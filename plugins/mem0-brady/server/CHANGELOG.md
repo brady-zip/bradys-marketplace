@@ -18,6 +18,14 @@
 
 ### Bug Fixes
 
+- **mcp_client**: hooks reach the MCP server from a session with a SOCKS proxy set
+
+A sandboxed agent session exports `ALL_PROXY=socks5h://…` alongside a `NO_PROXY` that
+  exempts loopback. httpx constructs a transport for every proxy in the environment up front,
+  so the missing `socksio` package raised on client creation, before `NO_PROXY` could route
+  `127.0.0.1` direct. Every recall and capture call failed open, leaving such sessions with no
+  memory and no error. `socksio` is now a base dependency.
+
 - **mcp_client**: `add()` silently dropped `agent_id` and `run_id`
 
 `McpMemory.search` lifted all three entity scopes out of `filters`; `add` lifted only `app_id`,

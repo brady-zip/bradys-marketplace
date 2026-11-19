@@ -24,6 +24,12 @@ dependencies = [
     # porting server.py to the 2.x API, not just widening this line.
     "mcp[cli]>=1.23.0,<2",
     "python-dotenv>=1.2.1",
+    # httpx builds a transport for EVERY proxy in the environment when the
+    # client is constructed, before NO_PROXY is consulted. A sandboxed agent
+    # session exports ALL_PROXY=socks5h://…, so without socksio every hook's
+    # call to a loopback MCP server raised ImportError — even though NO_PROXY
+    # exempts 127.0.0.1 — and recall and capture both failed open, silently.
+    "socksio>=1.0.0,<2",
 ]
 
 [project.scripts]
