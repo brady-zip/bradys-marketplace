@@ -75,6 +75,8 @@ python3 -m pytest tests/contract/ -v              # validates mem0ai internal AP
 python3 -m pytest tests/integration/ -v           # needs live Qdrant + Neo4j + Ollama
 python3 -m pytest tests/ -m "not integration" -v
 python3 -m pytest tests/unit/test_auth.py::TestIsOatToken::test_oat_token_detected -v
+python3 patches/apply.py [--check]                # app-scoped-inference SDK patch (run with the install's python)
+python3 tests/packaged/verify_app_scope.py --bin-dir <install-bin>  # e2e app isolation, fake model, isolated HOME
 
 # Each user-facing plugin ships its own health check
 bash plugins/<name>/scripts/check-setup.sh        # slack-bridge, dark-factory, datadog-dashboards (or /datadog-dashboards:doctor)
