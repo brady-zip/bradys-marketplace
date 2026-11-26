@@ -32,6 +32,7 @@ from mem0_mcp_selfhosted.helpers import (
     list_entities_facet,
     patch_gemini_parse_response,
     patch_graph_sanitizer,
+    report_sdk_app_scope,
     safe_bulk_delete,
 )
 
@@ -124,6 +125,7 @@ def _init_memory() -> Any:
     from mem0 import Memory
 
     memory = Memory.from_config(config_dict)
+    report_sdk_app_scope()
 
     # If split-model was requested, swap the graph LLM with the router
     if split_config and memory.graph is not None:

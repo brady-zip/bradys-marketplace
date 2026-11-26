@@ -360,6 +360,12 @@ else
     --with "sentence-transformers>=5" \
     --with "${SPACY_MODEL_URL}" \
     "${SERVER_DIR}[direct]" >/dev/null 2>&1 || die "uv tool install failed for ${SERVER_DIR}"
+  # This install runs mem0 in-process (managed stack: hooks AND the launchd
+  # server), so its SDK must carry the app-scoped-inference patch the Docker
+  # image applies too. Every reinstall above restores the pristine PyPI file,
+  # so this runs on every setup, not once. MCP mode skips it: no mem0 installed.
+  "$(uv tool dir 2>/dev/null)/mem0-mcp-selfhosted/bin/python" "${SERVER_DIR}/patches/apply.py" \
+    || die "mem0 SDK patch failed — see the message above (server/patches/apply.py)"
 fi
 export PATH="${UV_BIN}:${PATH}"
 for bin in mem0-mcp-selfhosted mem0-hook-context mem0-hook-stop; do

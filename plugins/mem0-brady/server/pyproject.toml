@@ -47,13 +47,18 @@ mem0-install-hooks = "mem0_mcp_selfhosted.hooks:install_main"
 # an external server over MCP needs none of it — which is the difference between
 # a multi-GB install and a small one.
 #
-# Pin to the 2.x line: the fork's server/hooks/config target mem0ai 2.x
-# (validated against 2.0.4/2.0.5). `uv tool install` re-resolves from these
-# constraints (it ignores uv.lock), so an upper bound keeps installs
-# reproducible against a future 3.x. The `graph` extra was dropped in 2.x
-# (graph deps come from `neo4j` below); team config disables graph anyway.
+# Pinned EXACTLY to 2.0.14. The fork's server/hooks/config target mem0ai 2.x,
+# and `uv tool install` re-resolves from these constraints (it ignores
+# uv.lock), so only the pin is reproducible. It is exact rather than a range
+# because patches/apply.py rewrites mem0/memory/main.py after install
+# (app-scoped inference, explained in that file) and is hash-guarded against
+# this one release: a range would let a rebuild resolve a newer mem0ai, and the
+# applier would fail that install rather than patch a file it was not written
+# against. Bumping this means rebasing the patch and re-recording its hashes.
+# The `graph` extra was dropped in 2.x (graph deps come from `neo4j` below);
+# team config disables graph anyway.
 direct = [
-    "mem0ai[llms]>=2.0.4,<3",
+    "mem0ai[llms]==2.0.14",
     "anthropic>=0.77.0",
     "neo4j>=5.23.1",
 ]

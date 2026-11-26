@@ -261,6 +261,22 @@ else:
         *)  pass "hook memory client: ${CLIENT}" ;;
       esac
     fi
+
+    # A host that runs mem0 in-process does inference here, so its SDK must
+    # carry the app-scoped-inference patch (server/patches/apply.py). Every
+    # `uv tool install --reinstall` restores the pristine PyPI file, so a manual
+    # reinstall that skipped setup silently re-opens the cross-app leak — the
+    # only visible symptom is a fact stored in one app going missing in another.
+    # An MCP-only install has no mem0; the applier says so and exits 0.
+    PATCH_APPLIER="$(dirname "${BASH_SOURCE[0]}")/../server/patches/apply.py"
+    if [ -f "$PATCH_APPLIER" ] && "$HOOK_PY" -c 'import importlib.util,sys; sys.exit(importlib.util.find_spec("mem0") is None)' 2>/dev/null; then
+      if PATCH_OUT="$("$HOOK_PY" "$PATCH_APPLIER" --check 2>&1)"; then
+        pass "mem0 SDK app-scoped inference patch present"
+      else
+        fail_required "mem0 SDK on this host is not app-scoped: ${PATCH_OUT##*error: }" \
+          "Re-run /mem0-brady:setup (it reinstalls and patches), or: \"$HOOK_PY\" \"$PATCH_APPLIER\""
+      fi
+    fi
   fi
 else
   fail_optional "mem0-hook-stop not on PATH — capture policy unknown" \

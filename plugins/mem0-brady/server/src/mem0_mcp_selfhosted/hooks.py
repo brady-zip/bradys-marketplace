@@ -255,7 +255,10 @@ def _get_memory():
 
     from mem0 import Memory
 
+    from mem0_mcp_selfhosted.helpers import report_sdk_app_scope
+
     _memory = Memory.from_config(config_dict)
+    report_sdk_app_scope()
     return _memory
 
 

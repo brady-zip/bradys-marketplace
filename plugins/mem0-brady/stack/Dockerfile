@@ -42,6 +42,16 @@ RUN uv tool install "/opt/mem0-mcp-selfhosted[direct]" \
     --with sentence-transformers
 ENV PATH="/root/.local/bin:${PATH}"
 
+# Scope mem0's inference pipeline (prior-message transcript, candidate search,
+# dedup, entity links) to the write's app_id. The pinned PyPI SDK ignores app_id
+# there, so two apps sharing user/agent leak extraction context into each other.
+# Hash-guarded against the exact pin: a drifted mem0ai fails the BUILD here
+# instead of shipping an unpatched server. See server/patches/apply.py.
+RUN /root/.local/share/uv/tools/mem0-mcp-selfhosted/bin/python \
+        /opt/mem0-mcp-selfhosted/patches/apply.py \
+    && /root/.local/share/uv/tools/mem0-mcp-selfhosted/bin/python \
+        /opt/mem0-mcp-selfhosted/patches/apply.py --check
+
 # Pin the HF cache so models baked at build time (as root) are found at runtime
 # (also root) — otherwise fastembed re-downloads the BM25 files on each recreate.
 ENV HF_HOME=/root/.cache/huggingface
