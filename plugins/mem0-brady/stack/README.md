@@ -39,22 +39,26 @@ disagree about bare values. Compose accepts `K=two words`; `source` runs `words`
 as a command and leaves `K` empty. Quote anything containing a space, `;`, `*`,
 `{` or `#`. Quoted values come back byte-identical from both.
 
-To drive it by hand instead of through setup:
+### Rebuild only the MCP server
+
+Run this from the root of the `bradys-marketplace` checkout you want to deploy,
+with Qdrant already running. The explicit Compose file selects that checkout's
+vendored server as the build source. `--no-deps` keeps the running Qdrant
+container and its storage mount in place.
 
 ```bash
-docker compose --env-file ~/.config/mem0-brady/.env up -d --build
-docker compose logs -f mem0-mcp          # confirm it binds :8081
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8081/mcp   # 406 = alive
+mem0_config="$HOME/.config/mem0-brady/.env"
+MEM0_BRADY_CONFIG_ENV="$mem0_config" docker compose \
+  -f "$PWD/plugins/mem0-brady/stack/docker-compose.yml" \
+  --env-file "$mem0_config" up -d --build --no-deps mem0-mcp
+bash plugins/mem0-brady/scripts/doctor.sh
 ```
 
-`406` is success here: streamable-HTTP rejects a plain GET (it wants
-`Accept: text/event-stream`), so any HTTP response proves the server is up.
+Doctor reports the running containers' Compose files, image IDs, creation and
+start times, the installed SDK patch status, and the live Qdrant mount.
 
-### Restart after editing the config
-
-A container keeps serving whatever it was started with. Editing the config
-without `up -d` leaves a stale container that looks perfectly healthy while
-using the old values — `/mem0-brady:doctor` compares the two and flags it.
+Run the same command without `--build` after editing only the server's config.
+Compose applies the change by recreating the server container.
 
 ## compose vs external
 
@@ -78,11 +82,17 @@ of sync.
 
 ## Storage
 
-`MEM0_BRADY_QDRANT_STORAGE` is an absolute host path, on purpose: vendoring this
-stack into the plugin repo must not move anybody's existing memories. Point it at
-wherever your data already is. The compose project name likewise defaults to
-`mem0-host` for continuity — renaming it creates a *second* set of containers
-against the same data rather than adopting the existing ones.
+The current Compose file stores live data in the Docker volume
+`<project>_qdrant-storage`. The project defaults to `mem0-host` and changing it
+selects a different volume. `MEM0_BRADY_QDRANT_SNAPSHOTS` selects the host path
+mounted at `/qdrant/snapshots`. `MEM0_BRADY_QDRANT_STORAGE` selects the old host
+directory mounted read-only at `/qdrant/restore`.
+
+Older containers can still use a host bind mount for live storage at
+`/qdrant/storage`. A full `docker compose up` from this checkout can recreate
+Qdrant with the named volume and start an empty store. Keep the server-only
+command above for MCP updates and migrate the live data before recreating
+Qdrant with the new layout.
 
 ## Tunnel + Access
 
