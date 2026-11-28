@@ -6,6 +6,7 @@
 - safe_bulk_delete(): Iterate + individual delete (never memory.delete_all())
 - get_default_user_id(): Default user_id injection
 - list_entities_facet(): Qdrant Facet API entity listing with scroll fallback
+- report_sdk_app_scope(): Log which mem0ai loaded and whether it scopes inference by app_id
 """
 
 from __future__ import annotations
@@ -342,3 +343,39 @@ def _list_entities_scroll_fallback(memory: Any) -> dict[str, list[dict]]:
         "agents": [{"value": v, "count": c} for v, c in entities["agent_id"].items()],
         "runs": [{"value": v, "count": c} for v, c in entities["run_id"].items()],
     }
+
+
+def report_sdk_app_scope() -> bool:
+    """Log the loaded mem0ai version and whether app-scoped inference is active.
+
+    patches/apply.py rewrites the installed SDK so ``Memory.add(infer=True)``
+    scopes its prior-message transcript, candidate search, dedup and entity
+    links by ``metadata.app_id`` (the pristine PyPI release ignores app there
+    and leaks extraction context between apps). The patch lands in site-packages,
+    where nothing else would reveal whether it took — a reinstall that skipped
+    the applier restores the leak with no symptom beyond subtly wrong memories.
+    So every in-process Memory init (the server and managed-stack hooks) says,
+    once, which SDK it loaded and whether the patch's ``_inference_scope`` is
+    present. Never raises: a missing patch degrades isolation, it must not take
+    memory down, and the doctor / Docker build are where it fails hard.
+    """
+    try:
+        import importlib.metadata
+
+        import mem0.memory.main as sdk_main
+
+        version = importlib.metadata.version("mem0ai")
+        patched = callable(getattr(sdk_main, "_inference_scope", None))
+    except Exception as exc:  # noqa: BLE001 — diagnostics only
+        logger.warning("could not determine mem0ai app-scope patch status: %s", exc)
+        return False
+    if patched:
+        logger.info("mem0ai %s loaded with app-scoped inference (%s)", version, sdk_main.__file__)
+    else:
+        logger.error(
+            "mem0ai %s at %s is UNPATCHED: inferred writes are not isolated by app_id. "
+            "Run <tool-python> <plugin>/server/patches/apply.py, or re-run setup / rebuild the image.",
+            version,
+            sdk_main.__file__,
+        )
+    return patched

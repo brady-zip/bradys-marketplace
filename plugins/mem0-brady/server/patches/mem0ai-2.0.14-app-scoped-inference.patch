@@ -1,0 +1,53 @@
+diff --git a/mem0/memory/main.py b/mem0/memory/main.py
+index 4aac8f8..bf992db 100644
+--- a/mem0/memory/main.py
++++ b/mem0/memory/main.py
+@@ -384,6 +384,20 @@ def _build_filters_and_metadata(
+     return base_metadata_template, effective_query_filters
+ 
+ 
++def _inference_scope(filters, metadata):
++    search_filters = {key: filters[key] for key in ("user_id", "agent_id", "run_id") if filters.get(key)}
++    app_id = metadata.get("app_id")
++    if app_id is None:
++        return _build_session_scope(search_filters), search_filters
++    if not isinstance(app_id, str) or not app_id.strip():
++        raise ValueError("app_id must be a non-empty string")
++
++    search_filters["app_id"] = app_id
++    # Legacy history has no app provenance. Use a distinct, unambiguous key
++    # for scoped transcripts, even when an ID contains delimiters.
++    return json.dumps(search_filters, sort_keys=True, separators=(",", ":")), search_filters
++
++
+ def _build_session_scope(filters):
+     """Build deterministic session scope string from entity IDs."""
+     parts = []
+@@ -886,12 +900,11 @@ class Memory(MemoryBase):
+         # === V3 PHASED BATCH PIPELINE ===
+ 
+         # Phase 0: Context gathering
+-        session_scope = _build_session_scope(filters)
++        session_scope, search_filters = _inference_scope(filters, metadata)
+         last_messages = self.db.get_last_messages(session_scope, limit=10)
+         parsed_messages = parse_messages(messages)
+ 
+         # Phase 1: Existing memory retrieval
+-        search_filters = {k: v for k, v in filters.items() if k in ("user_id", "agent_id", "run_id") and v}
+         query_embedding = self.embedding_model.embed(parsed_messages, "search")
+         existing_results = self.vector_store.search(
+             query=parsed_messages,
+@@ -2521,12 +2534,11 @@ class AsyncMemory(MemoryBase):
+         # === V3 PHASED BATCH PIPELINE (async) ===
+ 
+         # Phase 0: Context gathering
+-        session_scope = _build_session_scope(effective_filters)
++        session_scope, search_filters = _inference_scope(effective_filters, metadata)
+         last_messages = await asyncio.to_thread(self.db.get_last_messages, session_scope, 10)
+         parsed_messages = parse_messages(messages)
+ 
+         # Phase 1: Existing memory retrieval
+-        search_filters = {k: v for k, v in effective_filters.items() if k in ("user_id", "agent_id", "run_id") and v}
+         query_embedding = await asyncio.to_thread(self.embedding_model.embed, parsed_messages, "search")
+         existing_results = await asyncio.to_thread(
+             self.vector_store.search,

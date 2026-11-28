@@ -22,14 +22,11 @@
 # Qdrant and the MCP server, so the plugin owns no binary, agent, or storage dir.
 #
 # Compose stack only (MEM0_BRADY_STACK=compose):
-#   - docker is running and both containers are up
-#   - the named volume holding the live Qdrant data exists, the host snapshot
-#     dir is writable, and the read-only pre-compose dir still resolves — three
-#     things, because under compose they are three different places
-#   - the RUNNING container's config still matches the config file. A container
-#     keeps serving whatever it was started with, so an edited .env and a stale
-#     container are indistinguishable from the outside — this is the one check
-#     that catches it.
+#   - both containers are up and their Compose sources and images are visible
+#   - the running MCP container has the app-scoped inference patch and uses
+#     the configured LLM model
+#   - the running Qdrant container has persistent storage and, for the current
+#     named-volume layout, the configured snapshot and restore mounts
 #
 # Exits 0 if all required checks pass, 1 otherwise. Optional checks warn but
 # never fail the run.
@@ -86,9 +83,10 @@ case "$STACK" in
   compose)  MCP_MODE=1; COMPOSE_MODE=1 ;;
 esac
 # Names both the containers and the named volume the live data sits in
-# (<project>_qdrant-storage). Resolved up here, not in the compose section,
-# because the storage check needs it even when docker is down.
+# (<project>_qdrant-storage) in the current layout.
 COMPOSE_PROJECT="$(env_get MEM0_BRADY_COMPOSE_PROJECT)"; COMPOSE_PROJECT="${COMPOSE_PROJECT:-mem0-host}"
+COMPOSE_SERVER_REBUILD="From the intended repository checkout, follow the server-only rebuild in plugins/mem0-brady/stack/README.md."
+QDRANT_CID=""
 
 # The wrappers' own environment builder. Two sections run it rather than
 # restating what it does: the capture-policy client check (which client the
@@ -161,7 +159,7 @@ if [ "$MCP_MODE" = "1" ]; then
           # SAME line the container was started from. Disagreement therefore
           # means the container predates the config, not that the host is wrong.
           fail_required "host pins MEM0_USER_ID=${USER_ID}, which the server does not hold" \
-            "The running container is stale relative to ${ENV_FILE} — restart it: docker compose --env-file ${ENV_FILE} up -d"
+            "Check the server config against ${ENV_FILE}. ${COMPOSE_SERVER_REBUILD}"
         else
           fail_required "host pins MEM0_USER_ID=${USER_ID}, which the server does not hold" \
             "Remove MEM0_USER_ID from ${ENV_FILE} — under an external stack the server owns the namespace, and a host copy that disagrees is enforced against writes that land elsewhere."
@@ -261,6 +259,22 @@ else:
         *)  pass "hook memory client: ${CLIENT}" ;;
       esac
     fi
+
+    # A host that runs mem0 in-process does inference here, so its SDK must
+    # carry the app-scoped-inference patch (server/patches/apply.py). Every
+    # `uv tool install --reinstall` restores the pristine PyPI file, so a manual
+    # reinstall that skipped setup silently re-opens the cross-app leak — the
+    # only visible symptom is a fact stored in one app going missing in another.
+    # An MCP-only install has no mem0; the applier says so and exits 0.
+    PATCH_APPLIER="$(dirname "${BASH_SOURCE[0]}")/../server/patches/apply.py"
+    if [ -f "$PATCH_APPLIER" ] && "$HOOK_PY" -c 'import importlib.util,sys; sys.exit(importlib.util.find_spec("mem0") is None)' 2>/dev/null; then
+      if PATCH_OUT="$("$HOOK_PY" "$PATCH_APPLIER" --check 2>&1)"; then
+        pass "mem0 SDK app-scoped inference patch present"
+      else
+        fail_required "mem0 SDK on this host is not app-scoped: ${PATCH_OUT##*error: }" \
+          "Re-run /mem0-brady:setup (it reinstalls and patches), or: \"$HOOK_PY\" \"$PATCH_APPLIER\""
+      fi
+    fi
   fi
 else
   fail_optional "mem0-hook-stop not on PATH — capture policy unknown" \
@@ -352,9 +366,6 @@ else
 fi
 
 # --- Compose stack -----------------------------------------------------------
-# Only meaningful when the plugin owns the containers. The point of these checks
-# is drift: a container keeps running happily against the config it was STARTED
-# with, so an edited .env and a stale container look identical from the outside.
 if [ "$COMPOSE_MODE" = "1" ]; then
   print_header "Compose stack (required)"
   if ! command -v docker >/dev/null 2>&1; then
@@ -363,83 +374,119 @@ if [ "$COMPOSE_MODE" = "1" ]; then
     fail_required "docker is installed but not running" "Start Docker, then re-run."
   else
     pass "docker running"
+    MCP_CID=""
     for svc in qdrant mem0-mcp; do
-      cid="$(docker ps -q -f "name=^${COMPOSE_PROJECT}-${svc}-1$" 2>/dev/null || true)"
-      if [ -n "$cid" ]; then
-        pass "${COMPOSE_PROJECT}-${svc}-1 running"
-      else
-        fail_required "${COMPOSE_PROJECT}-${svc}-1 not running" \
-          "Start it: docker compose --env-file ${ENV_FILE} up -d"
+      container="${COMPOSE_PROJECT}-${svc}-1"
+      cid="$(docker ps -q -f "name=^${container}$" 2>/dev/null || true)"
+      if [ -z "$cid" ]; then
+        fail_required "$container not running" "Check the existing Compose containers and mounts before recreating them."
+        continue
       fi
+      pass "$container running"
+      # The Compose file that created the container may come from a different
+      # checkout or plugin installation than this copy of doctor.
+      if ! docker inspect --format '          Compose files: {{index .Config.Labels "com.docker.compose.project.config_files"}}
+          Image: {{.Config.Image}} ({{.Image}})
+          Container created: {{.Created}}, started: {{.State.StartedAt}}' "$cid" 2>/dev/null; then
+        fail_optional "could not inspect the running $container container"
+      fi
+      case "$svc" in
+        qdrant) QDRANT_CID="$cid" ;;
+        mem0-mcp) MCP_CID="$cid" ;;
+      esac
     done
-    # The drift check proper: compare the model the container was started with
-    # against the one the config now says. They diverge the moment you edit the
-    # config without restarting, and every write silently uses the old value.
-    live_model="$(docker exec "${COMPOSE_PROJECT}-mem0-mcp-1" printenv MEM0_LLM_MODEL 2>/dev/null || true)"
-    cfg_model="$(env_get MEM0_LLM_MODEL)"
-    if [ -n "$live_model" ] && [ -n "$cfg_model" ]; then
-      if [ "$live_model" = "$cfg_model" ]; then
-        pass "container config matches ${ENV_FILE} (MEM0_LLM_MODEL=${live_model})"
+    if [ -n "$MCP_CID" ]; then
+      # --check accepts hook-only installs without mem0ai. The Compose server
+      # performs inference, so explicitly require the SDK as well as the patch.
+      if patch_out="$(docker exec "$MCP_CID" sh -c '
+        python=/root/.local/share/uv/tools/mem0-mcp-selfhosted/bin/python
+        applier=/opt/mem0-mcp-selfhosted/patches/apply.py
+        if [ ! -f "$applier" ]; then
+          echo "patch verifier is missing from the image"
+          exit 1
+        fi
+        "$python" -I -B -c "from importlib.metadata import version; version(\"mem0ai\")" &&
+          exec "$python" -I -B "$applier" --check
+      ' 2>&1)"; then
+        pass "running MCP server has the mem0 SDK app-scoped inference patch"
       else
-        fail_required "container is running MEM0_LLM_MODEL=${live_model} but the config says ${cfg_model}" \
-          "The container predates your edit — restart it: docker compose --env-file ${ENV_FILE} up -d"
+        fail_required "could not verify the mem0 SDK app-scoped inference patch in the running MCP server: ${patch_out##*$'\n'}" \
+          "$COMPOSE_SERVER_REBUILD"
+      fi
+
+      # A config edit only takes effect when the server is recreated.
+      live_model="$(docker exec "$MCP_CID" printenv MEM0_LLM_MODEL 2>/dev/null || true)"
+      cfg_model="$(env_get MEM0_LLM_MODEL)"
+      if [ -n "$live_model" ] && [ -n "$cfg_model" ]; then
+        if [ "$live_model" = "$cfg_model" ]; then
+          pass "container config matches ${ENV_FILE} (MEM0_LLM_MODEL=${live_model})"
+        else
+          fail_required "container is running MEM0_LLM_MODEL=${live_model} but the config says ${cfg_model}" \
+            "$COMPOSE_SERVER_REBUILD"
+        fi
       fi
     fi
   fi
 fi
 
 # --- Qdrant storage ----------------------------------------------------------
+compose_check_storage() {
+  local mounts storage volume snapshot restore
+  if ! mounts="$(docker inspect --format '{{json .Mounts}}' "$1" 2>/dev/null)" ||
+     ! storage="$(jq -ce '[.[] | select(.Destination == "/qdrant/storage" and .RW)][0]' <<< "$mounts" 2>/dev/null)"; then
+    fail_required "could not verify writable storage at /qdrant/storage in the running Qdrant container" \
+      "Inspect the Qdrant container mounts before changing its storage configuration."
+    return
+  fi
+
+  case "$(jq -r '.Type' <<< "$storage")" in
+    bind)
+      pass "live Qdrant storage uses the bind mount $(jq -r '.Source' <<< "$storage")"
+      fail_optional "Qdrant uses the legacy bind-mount layout" \
+        "Keep this Qdrant container in place for server-only updates. Plan a storage migration before recreating it with the current Compose file."
+      return
+      ;;
+    volume)
+      volume="$(jq -r '.Name' <<< "$storage")"
+      pass "live Qdrant storage uses Docker volume ${volume}"
+      if [ "$volume" != "${COMPOSE_PROJECT}_qdrant-storage" ]; then
+        fail_optional "running storage volume differs from ${COMPOSE_PROJECT}_qdrant-storage" \
+          "Check the Compose configuration before recreating Qdrant."
+      fi
+      ;;
+    *)
+      fail_required "the /qdrant/storage mount is neither a bind mount nor a Docker volume" \
+        "Inspect the running container before changing its storage configuration."
+      return
+      ;;
+  esac
+
+  snapshot="$(jq -r '.[] | select(.Destination == "/qdrant/snapshots" and .Type == "bind" and .RW) | .Source' <<< "$mounts")"
+  if [ -n "$snapshot" ] && [ -d "$snapshot" ] && [ -w "$snapshot" ]; then
+    pass "writable snapshot bind mount: ${snapshot}"
+  else
+    fail_optional "could not verify a writable host bind mount at /qdrant/snapshots" \
+      "Check the running Qdrant container mounts and snapshot destination."
+  fi
+
+  restore="$(jq -r '.[] | select(.Destination == "/qdrant/restore" and .Type == "bind" and (.RW | not)) | .Source' <<< "$mounts")"
+  if [ -z "$(env_get MEM0_BRADY_QDRANT_STORAGE)" ]; then
+    fail_required "no MEM0_BRADY_QDRANT_STORAGE in ${ENV_FILE}" \
+      "The current Compose file requires this setting to resolve its restore mount."
+  elif [ -n "$restore" ] && [ -d "$restore" ]; then
+    pass "read-only restore bind mount: ${restore}"
+  else
+    fail_optional "could not verify the read-only host bind mount at /qdrant/restore" \
+      "Check the running Qdrant container mounts before recovering pre-compose snapshots."
+  fi
+}
+
 print_header "Qdrant storage (required)"
 if [ "$COMPOSE_MODE" = "1" ]; then
-  # Under compose the live data is NOT on a host path — it sits in a named
-  # volume on the VM's own filesystem, to keep virtiofs/FUSE out of Qdrant's
-  # mmap path (see the comments in stack/docker-compose.yml). So the one
-  # directory this used to check is now three separate things, and calling any
-  # of the other two "storage" sends you to the wrong place mid-incident.
-  QVOLUME="${COMPOSE_PROJECT}_qdrant-storage"
-  if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
-    # The compose section above already failed the run on this; don't double-count.
-    fail_optional "cannot check the live storage volume (${QVOLUME}) — docker is not available" \
-      "Start Docker, then re-run."
-  elif docker volume inspect "$QVOLUME" >/dev/null 2>&1; then
-    pass "live storage volume present: ${QVOLUME}"
+  if [ -n "$QDRANT_CID" ]; then
+    compose_check_storage "$QDRANT_CID"
   else
-    fail_required "live storage volume missing: ${QVOLUME}" \
-      "It is created on first start (docker compose --env-file ${ENV_FILE} up -d). If it existed and is now gone, the memories went with it — restore from a snapshot."
-  fi
-
-  # The only copy of the data that outlives the VM. `colima delete` or a stray
-  # `docker volume rm` takes the volume; this is what is left.
-  CSNAPS="$(env_get MEM0_BRADY_QDRANT_SNAPSHOTS)"
-  if [ -z "$CSNAPS" ]; then
-    # Config predates the key. Fall back to the LITERAL default in
-    # docker-compose.yml, not to ${DATA_DIR}/... — compose hardcodes $HOME in its
-    # `:-`, so on a custom data dir a derived path names something compose never
-    # mounts, and the real snapshot dir would go unchecked.
-    CSNAPS="${HOME}/.local/share/mem0-brady/qdrant-snapshots"
-    fail_optional "MEM0_BRADY_QDRANT_SNAPSHOTS unset — assuming compose's built-in default (${CSNAPS})" \
-      "Re-run /mem0-brady:setup to pin it in ${ENV_FILE}."
-  fi
-  if [ -d "$CSNAPS" ] && [ -w "$CSNAPS" ]; then
-    pass "snapshot dir present + writable: ${CSNAPS}"
-  elif [ -d "$CSNAPS" ]; then
-    fail_optional "snapshot dir not writable: ${CSNAPS}" "chmod u+w ${CSNAPS}"
-  else
-    fail_optional "snapshot dir missing: ${CSNAPS}" \
-      "compose recreates it on next start, but until a snapshot lands there the volume is the only copy."
-  fi
-
-  # Mounted read-only at /qdrant/restore, and holds no live data. Compose still
-  # refuses to start without the variable, so an unset one is fatal; a path that
-  # no longer exists only costs you the ability to recover pre-compose snapshots.
-  CSTORAGE="$(env_get MEM0_BRADY_QDRANT_STORAGE)"
-  if [ -z "$CSTORAGE" ]; then
-    fail_required "no MEM0_BRADY_QDRANT_STORAGE in ${ENV_FILE}" "compose refuses to start without it — run /mem0-brady:setup."
-  elif [ -d "$CSTORAGE" ]; then
-    pass "pre-compose dir mounted read-only at /qdrant/restore: ${CSTORAGE}"
-  else
-    fail_optional "pre-compose dir missing: ${CSTORAGE}" \
-      "Only matters if you still need to recover a snapshot taken before the move to compose; otherwise drop the /qdrant/restore mount."
+    printf "  SKIP    no running Qdrant container to inspect\n"
   fi
 elif [ "$STACK" != "managed" ]; then
   pass "storage is owned by an external stack, not the plugin"
@@ -582,7 +629,7 @@ if [ "$REQUIRED_FAILED" -eq 0 ] && [ "$OPTIONAL_FAILED" -eq 0 ]; then
   printf "${GREEN}All checks passed.${NC} mem0-brady is healthy — recall/capture hooks and mcp__mem0__* tools are live.\n"
   exit 0
 fi
-[ "$REQUIRED_FAILED" -gt 0 ] && printf "${RED}${REQUIRED_FAILED} required check(s) failed.${NC} Fix the items above (usually: re-run /mem0-brady:setup).\n"
-[ "$OPTIONAL_FAILED" -gt 0 ] && printf "${YELLOW}${OPTIONAL_FAILED} optional check(s) warned.${NC} The plugin still works.\n"
+[ "$REQUIRED_FAILED" -gt 0 ] && printf "${RED}${REQUIRED_FAILED} required check(s) failed.${NC} See the fixes above.\n"
+[ "$OPTIONAL_FAILED" -gt 0 ] && printf "${YELLOW}${OPTIONAL_FAILED} optional check(s) warned.${NC}\n"
 [ "$REQUIRED_FAILED" -gt 0 ] && exit 1
 exit 0
